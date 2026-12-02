@@ -44,6 +44,18 @@ class ExtracaoTest(unittest.TestCase):
             ("Ana", "pode não ter enviado ontem", "o dossiê ao juiz"),
         )
 
+    def test_ordem_dos_operadores_modais(self):
+        for operadores in ("não pode", "pode não"):
+            with self.subTest(operadores=operadores):
+                self.assert_triplas(
+                    f"Lia {operadores} ajudar o diretor com voz clara.",
+                    ("Lia", f"{operadores} ajudar", "o diretor com voz clara"),
+                )
+        self.assert_triplas(
+            "O pesquisador não poderia fechar o laboratório.",
+            ("O pesquisador", "não poderia fechar", "o laboratório"),
+        )
+
     def test_copula_com_modificador_e_coordenacao(self):
         self.assert_triplas("Zuleica é muito calma.", ("Zuleica", "é", "muito calma"))
         self.assert_triplas(
@@ -76,6 +88,33 @@ class ExtracaoTest(unittest.TestCase):
         self.assert_triplas(
             "Lia e Zeca se reuniram na praça.",
             ("Lia e Zeca", "se reuniram", "na praça"),
+        )
+
+    def test_coordenacao_com_complemento_compartilhado_ou_foco(self):
+        self.assert_triplas(
+            "A professora vai ler e revisar o relatório.",
+            ("A professora", "vai ler", "e revisar o relatório"),
+        )
+        self.assert_triplas(
+            "A professora não vai ler e revisar o relatório.",
+            ("A professora", "não vai ler", "e revisar o relatório"),
+        )
+        self.assert_triplas(
+            "A professora pode ler ou revisar o relatório.",
+            ("A professora", "pode", "ler ou revisar o relatório"),
+        )
+        self.assert_triplas(
+            "A professora vai revisar o relatório e corrigir a carta.",
+            ("A professora", "vai revisar", "o relatório"),
+            ("A professora", "vai corrigir", "a carta"),
+        )
+        self.assert_triplas(
+            "Nara fotografou apenas a ponte e a torre.",
+            ("Nara", "fotografou", "apenas a ponte e a torre"),
+        )
+        self.assert_triplas(
+            "A professora só vai revisar o relatório e corrigir a carta.",
+            ("A professora", "só vai revisar", "o relatório e corrigir a carta"),
         )
 
     def test_passiva_e_flexao_da_alternativa_ativa(self):
@@ -125,6 +164,29 @@ class ExtracaoTest(unittest.TestCase):
             ("Nara", "não disse", "que Ivo revisou o relatório"),
         )
 
+    def test_relato_sob_negacao_nominal_e_hipotese(self):
+        conteudo = "que Ivo revisou o relatório"
+        for sujeito, relacao in (("Ninguém", "disse"), ("Ana", "teria dito"), ("Ana", "dirá")):
+            with self.subTest(sujeito=sujeito, relacao=relacao):
+                self.assert_triplas(f"{sujeito} {relacao} {conteudo}.", (sujeito, relacao, conteudo))
+        self.assert_triplas(
+            f"Ana disse {conteudo}.",
+            ("Ana", "disse", conteudo),
+            ("Ivo", "revisou", "o relatório"),
+        )
+
+    def test_condicao_modifica_relato_sem_virar_complemento(self):
+        for verbo in ("disse", "anunciará"):
+            with self.subTest(verbo=verbo):
+                self.assert_triplas(
+                    f"Se a verba chegar, Paulo {verbo} que Maria comprou a casa.",
+                    ("Paulo", f"{verbo} se a verba chegar", "que Maria comprou a casa"),
+                )
+        self.assert_triplas(
+            "A diretora disse, se a verba chegar, que a equipe comprou a casa.",
+            ("A diretora", "disse se a verba chegar", "que a equipe comprou a casa"),
+        )
+
     def test_interrogativa_indireta_e_direta(self):
         self.assert_triplas(
             "Nara perguntou se Ivo revisou o relatório.",
@@ -133,6 +195,14 @@ class ExtracaoTest(unittest.TestCase):
         self.assert_triplas(
             "Ana perguntou onde Ivo deixou as chaves.",
             ("Ana", "perguntou", "onde Ivo deixou as chaves"),
+        )
+        self.assert_triplas(
+            "Lia perguntou se Ivo comprou pão e leite.",
+            ("Lia", "perguntou", "se Ivo comprou pão e leite"),
+        )
+        self.assert_triplas(
+            "Lia disse por que João comprou o carro.",
+            ("Lia", "disse", "por que João comprou o carro"),
         )
         self.assert_triplas("Ivo revisou o relatório?")
 
@@ -145,6 +215,11 @@ class ExtracaoTest(unittest.TestCase):
             "Rita encontrou Paula. Ela fechou a janela.",
             ("Rita", "encontrou", "Paula"),
             ("Ela", "fechou", "a janela"),
+        )
+        self.assert_triplas(
+            "Rita conversou com Clara. Ela fechou a porta.",
+            ("Rita", "conversou", "com Clara"),
+            ("Ela", "fechou", "a porta"),
         )
         self.assert_triplas(
             "A violinista ensaiou. Ela apresentou o concerto.",
@@ -182,6 +257,22 @@ class ExtracaoTest(unittest.TestCase):
             "Rita negou a identidade da empresa: Árvore Azul.",
             ("Rita", "negou", "a identidade da empresa: Árvore Azul"),
         )
+
+    def test_eventos_nominais_exigem_contexto_de_realizacao(self):
+        variantes = (
+            ("Sem a visita de Dora à escola", "anunciou"),
+            ("Durante a visita de Dora à escola", "anunciará"),
+            ("Durante a visita de Dora à escola", "anunciaria"),
+            ("Durante a eventual visita de Dora à escola", "anunciou"),
+            ("Durante a visita planejada de Dora à escola", "anunciou"),
+            ("Se ocorrer a visita de Dora à escola", "anunciou"),
+        )
+        for contexto, verbo in variantes:
+            with self.subTest(contexto=contexto, verbo=verbo):
+                self.assert_triplas(
+                    f"{contexto}, o diretor {verbo} a reforma.",
+                    ("o diretor", f"{verbo} {contexto[:1].lower()}{contexto[1:]}", "a reforma"),
+                )
 
     def test_exemplo_original(self):
         triplas = self.extrator.extrair(EXEMPLO)

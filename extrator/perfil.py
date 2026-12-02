@@ -17,6 +17,9 @@ PALAVRAS_INTERROGATIVAS = frozenset({
 })
 NEGACAO = frozenset({"não", "nunca", "jamais", "tampouco"})
 INCERTEZA = frozenset({"talvez", "possivelmente", "supostamente", "provavelmente"})
+QUANTIFICADORES_NEGATIVOS = frozenset({"ninguém", "nada", "nenhum", "nenhuma", "nenhuns", "nenhumas"})
+FOCO_RESTRITIVO = frozenset({"apenas", "exclusivamente", "só", "somente", "unicamente"})
+MARCADORES_CONDICIONAIS = frozenset({"se", "caso", "contanto", "desde", "salvo"})
 CONTROLE_SUJEITO = frozenset({
     "começar", "conseguir", "continuar", "decidir", "dever", "esperar", "ir",
     "ousar", "parar", "poder", "pretender", "prometer", "querer", "tentar",
@@ -51,6 +54,11 @@ VERBOS_DE_IDENTIFICACAO = DECLARATIVOS | frozenset({
 EVENTOS_COM_PARTICIPANTE = {"chegada": "chegou", "retorno": "retornou", "visita": "visitou"}
 # Nestes contextos antepostos, o sujeito da oração pode licenciar o participante.
 EVENTOS_COM_CONTROLE = {"aparição": "fez", "comparecimento": "teve"}
+EVENTOS_NAO_REALIZADOS = frozenset({
+    "adiado", "adiar", "agendado", "agendar", "cancelado", "cancelar", "eventual", "futuro",
+    "hipotético", "planejado", "planejar", "possível", "previsto", "prever", "provável",
+    "proposto", "propor", "suposto", "supor",
+})
 
 # Agentes não tipados exigem um núcleo ocupacional e artigo definido contraído.
 AGENTES_HUMANOS = frozenset({

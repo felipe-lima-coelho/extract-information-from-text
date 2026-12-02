@@ -56,7 +56,6 @@ class Quadro:
 _SUJEITOS = ("nsubj", "csubj")
 _FOCO = ("ccomp", "xcomp", "obj", "iobj", "obl")
 _NOMINAIS = {"NOUN", "PROPN", "PRON"}
-_SEM_COORDENACAO = frozenset({"cc", "conj"})
 
 
 def normalizar(texto: str) -> str:
@@ -122,7 +121,7 @@ class _Sentenca:
         self.sentenca = sentenca
         self.anteriores = anteriores
         self.mencoes = tuple(token for token in sentenca if (
-            token.pos_ in {"NOUN", "PROPN"} and dep(token) in {"nsubj", "obj", "iobj"}
+            token.pos_ in {"NOUN", "PROPN"} and dep(token) not in {"appos", "compound", "fixed", "flat"}
         ))
         self.pergunta = any(token.text == "?" and token.head == sentenca.root for token in sentenca)
         self.oracoes = tuple(token for token in sentenca if (
@@ -159,21 +158,82 @@ class _Sentenca:
             filho.lower_ in perfil.NEGACAO or filho.lower_ in perfil.INCERTEZA
         ))
 
+    @staticmethod
+    def _foco_restritivo(token: Token) -> tuple[Token, ...]:
+        return tuple(filho for filho in filhos(token, "advmod") if filho.lower_ in perfil.FOCO_RESTRITIVO)
+
     def _indireta(self, token: Token) -> bool:
         pai = token.head
-        if dep(token) not in {"ccomp", "advcl"} or pai.lemma_ not in perfil.INTERROGATIVOS | perfil.DECLARATIVOS:
+        papel = dep(token)
+        if papel == "advcl":
+            if pai.lemma_ not in perfil.INTERROGATIVOS or token.left_edge.i <= pai.i:
+                return False
+            if token.left_edge.i and token.left_edge.nbor(-1).text in {",", ";", ":"}:
+                return False
+        elif papel != "ccomp" or pai.lemma_ not in perfil.INTERROGATIVOS | perfil.DECLARATIVOS:
             return False
-        palavras = {
-            parte.lower_ for parte in subarvore(token, cortar_dep=frozenset({"advcl", "acl", "ccomp", "xcomp", "conj"}))
-            if parte.i < token.i and dep(parte) in {"advmod", "mark", "obj", "obl", "det", "nsubj"}
-        }
-        return bool(palavras & perfil.PALAVRAS_INTERROGATIVAS)
+        partes = tuple(
+            parte for parte in subarvore(token, cortar_dep=frozenset({"advcl", "acl", "ccomp", "xcomp", "conj"}))
+            if parte.i < token.i and dep(parte) in {"advmod", "case", "mark", "obj", "obl", "det", "nsubj"}
+        )
+        if any(parte.lower_ in perfil.PALAVRAS_INTERROGATIVAS for parte in partes):
+            return True
+        return any(
+            antes.lower_ == "por" and depois.lower_ == "que" and antes.i + 1 == depois.i
+            for antes, depois in zip(partes, partes[1:])
+        )
+
+    def _e_condicao(self, adjunto: Token) -> bool:
+        return (
+            not self._indireta(adjunto)
+            and any(marcador.lower_ in perfil.MARCADORES_CONDICIONAIS for marcador in filhos(adjunto, "mark"))
+        )
+
+    def _condicoes(self, token: Token) -> tuple[Token, ...]:
+        condicoes = [adjunto for adjunto in filhos(token, "advcl") if self._e_condicao(adjunto)]
+        # Uma condição entre o verbo e o marcador do complemento modifica
+        # o relato. O analisador pode ligá-la ao núcleo da oração encaixada.
+        for complemento in filhos(token, "ccomp"):
+            marcadores = filhos(complemento, "mark")
+            if marcadores:
+                condicoes.extend(
+                    adjunto for adjunto in filhos(complemento, "advcl")
+                    if adjunto.right_edge.i < marcadores[0].i and self._e_condicao(adjunto)
+                )
+        return tuple(condicoes)
+
+    def _restringe_afirmacao(self, token: Token) -> bool:
+        cadeia = (token, *self._auxiliares(token), *self._copula(token))
+        hipotetico = any(
+            verbo.morph.get("Mood") in (["Cnd"], ["Sub"], ["Imp"])
+            or verbo.morph.get("Tense") == ["Fut"]
+            or verbo.lemma_ in perfil.MODAIS
+            or (verbo != token and verbo.lemma_ == "ir")
+            for verbo in cadeia
+        )
+        sujeito = self._sujeito(token)
+        sujeito_negativo = sujeito is not None and any(
+            parte.lower_ in perfil.QUANTIFICADORES_NEGATIVOS
+            for parte in (sujeito, *filhos(sujeito, "det"))
+        )
+        return bool(self._qualificadores(token) or hipotetico or sujeito_negativo or self._condicoes(token))
 
     def _opaca(self, token: Token) -> bool:
         grupo = self._grupo(token)
+        papeis_compartilhados = ("obj", "iobj")
+        if token.lemma_ in perfil.DECLARATIVOS:
+            papeis_compartilhados += ("ccomp",)
         return bool(grupo) and (
             any(conector(parte) not in {"e", "mas", "porém"} for parte in grupo)
-            or any(qualificador.lower_ in perfil.NEGACAO for qualificador in self._qualificadores(token))
+            or self._qualificadores(token)
+            or self._foco_restritivo(token)
+            or (
+                token.pos_ in {"VERB", "AUX"} and not filhos(token, *_FOCO)
+                and any(
+                    filhos(parte, *papeis_compartilhados) and not filhos(parte, *_SUJEITOS)
+                    for parte in grupo
+                )
+            )
         )
 
     def _escopo(self, token: Token) -> tuple[str, Token | None, Token | None]:
@@ -192,7 +252,7 @@ class _Sentenca:
             if self._indireta(atual):
                 return "pergunta", pai, None
             if papel == "ccomp":
-                if pai.lemma_ not in perfil.DECLARATIVOS or self._qualificadores(pai) or self._opaca(pai):
+                if pai.lemma_ not in perfil.DECLARATIVOS or self._restringe_afirmacao(pai) or self._opaca(pai):
                     return "subordinada", pai, None
                 if atribuidor is None:
                     atribuidor = pai
@@ -209,6 +269,14 @@ class _Sentenca:
             sujeitos = filhos(atual, *_SUJEITOS)
             if len(sujeitos) == 1:
                 return sujeitos[0]
+            if not sujeitos and atual.lemma_ in perfil.MODAIS:
+                # O modelo pode marcar um nome pré-modal como cc do infinitivo.
+                nomes = [
+                    candidato for subordinada in filhos(atual, "xcomp") for candidato in filhos(subordinada, "cc")
+                    if candidato.pos_ == "PROPN" and candidato.i < atual.i and candidato == self.sentenca[0]
+                ]
+                if len(nomes) == 1:
+                    return nomes[0]
             if sujeitos or atual.head == atual:
                 return None
             if dep(atual) == "conj":
@@ -221,34 +289,45 @@ class _Sentenca:
             else:
                 return None
 
+    @staticmethod
+    def _tracos(mencao: Token) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        # O gênero de um nome próprio nu pode ser um palpite do modelo.
+        # A concordância de determinantes e adjetivos dá evidência independente.
+        genero = mencao.morph.get("Gender")
+        if mencao.pos_ == "PROPN":
+            generos = {
+                valor for parte in filhos(mencao, "amod", "det") for valor in parte.morph.get("Gender")
+            }
+            genero = list(generos) if len(generos) == 1 else []
+        return tuple(genero), tuple(mencao.morph.get("Number"))
+
     def _referente(self, token: Token) -> Token:
         if token.lower_ not in {"ele", "ela", "eles", "elas"}:
             return token
-        tracos = ("Gender", "Number")
+        tracos = self._tracos(token)
         candidatos = {}
         for mencao in (*self.anteriores, *self.mencoes):
             if mencao.i >= token.i or mencao.head == token.head or len(coordenados(mencao)) > 1:
                 continue
-            if any(
-                mencao.morph.get(traco) and mencao.morph.get(traco) != token.morph.get(traco)
-                for traco in tracos
-            ):
+            if any(valor and esperado and valor != esperado for valor, esperado in zip(self._tracos(mencao), tracos)):
                 continue
-            candidatos[renderizar(subarvore(mencao)).casefold()] = mencao
+            candidatos[sem_preposicao(mencao).casefold()] = mencao
         if len(candidatos) == 1:
             candidato = next(iter(candidatos.values()))
-            if all(candidato.morph.get(traco) == token.morph.get(traco) for traco in tracos):
+            if all(tracos) and self._tracos(candidato) == tracos:
                 return candidato
         return token
 
-    def _frase(self, token: Token, *, cortar_dep: frozenset[str] = frozenset()) -> str:
-        return renderizar(subarvore(token, cortar_dep=cortar_dep))
+    def _frase(self, token: Token) -> str:
+        return renderizar(subarvore(token))
 
     def _sujeitos(self, sujeito: Token) -> tuple[str, ...]:
-        return (self._frase(self._referente(sujeito)),)
+        referente = self._referente(sujeito)
+        return (self._frase(sujeito) if referente == sujeito else sem_preposicao(referente),)
 
     def _os_argumentos(self, token: Token, *, excluir: frozenset[int] = frozenset()) -> tuple[Argumento, ...]:
         argumentos = []
+        condicoes = frozenset(parte.i for parte in self._condicoes(token))
         for filho in filhos(token):
             papel = dep(filho)
             if filho.i in excluir:
@@ -259,10 +338,10 @@ class _Sentenca:
                 continue
             declarada = None
             if papel in {"ccomp", "xcomp"}:
-                partes = subarvore(filho, cortar_dep=frozenset({"cc"}) if self._indireta(filho) else frozenset())
+                partes = subarvore(filho, cortar=condicoes)
                 extras = self._grupo(filho)
                 if extras:
-                    partes += tuple(parte for extra in extras for parte in subarvore(extra))
+                    partes += tuple(parte for extra in extras for parte in subarvore(extra, cortar=condicoes))
                 alternativas = (renderizar(partes),)
                 if papel == "ccomp" and token.lemma_ in perfil.DECLARATIVOS and not self._indireta(filho):
                     declarada = filho.idx
@@ -272,9 +351,12 @@ class _Sentenca:
                     papel == "obj" and token.lemma_ in perfil.OBJETO_DISTRIBUTIVO
                     and len(grupo) > 1 and all(conector(parte) == "e" for parte in grupo[1:])
                     and not self._qualificadores(token)
+                    and not self._foco_restritivo(token)
+                    and not any(parte.lower_ in perfil.FOCO_RESTRITIVO for parte in subarvore(filho))
                 ):
                     alternativas = tuple(
-                        self._frase(parte, cortar_dep=_SEM_COORDENACAO) for parte in grupo
+                        renderizar(subarvore(parte, cortar=frozenset(t.i for t in filhos(parte, "cc", "conj"))))
+                        for parte in grupo
                     )
                 else:
                     alternativas = (self._frase(filho),)
@@ -283,10 +365,12 @@ class _Sentenca:
 
     def _contexto(self, token: Token, argumentos: tuple[Argumento, ...]) -> tuple[str, ...]:
         argumentos_usados = {arg.inicio for arg in argumentos}
+        candidatos = {*filhos(token, "advmod", "advcl", "obl"), *self._condicoes(token)}
+        operadores = {*self._qualificadores(token), *self._foco_restritivo(token)}
         return tuple(
             renderizar(subarvore(filho), minuscula_inicial=True)
-            for filho in filhos(token, "advmod", "advcl", "obl")
-            if filho.idx not in argumentos_usados and filho not in self._qualificadores(token)
+            for filho in sorted(candidatos - operadores, key=lambda parte: parte.i)
+            if filho.idx not in argumentos_usados
         )
 
     def _origem(self, token: Token, regra: str) -> Origem:
@@ -297,15 +381,31 @@ class _Sentenca:
             complemento.idx if complemento is not None else None,
         )
 
-    def _quadro_verbal(self, token: Token, sujeito: Token) -> list[Quadro]:
-        sujeitos = self._sujeitos(sujeito)
-        auxiliares = filhos(token, "aux")
+    def _auxiliares(self, token: Token) -> tuple[Token, ...]:
+        atual = token
+        while True:
+            auxiliares = filhos(atual, "aux")
+            if auxiliares or dep(atual) != "conj" or filhos(atual, *_SUJEITOS):
+                return auxiliares
+            pai = self._pai_coordenado(atual)
+            forma = atual.morph.get("VerbForm")
+            if forma not in (["Inf"], ["Part"], ["Ger"]) or forma != pai.morph.get("VerbForm"):
+                return ()
+            atual = pai
+
+    def _palavras_relacao(self, token: Token, copula: tuple[Token, ...] = ()) -> tuple[Token, ...]:
         particulas = tuple(
             filho for filho in filhos(token, "expl", "mark")
             if dep(filho) == "expl" or filho.pos_ == "PART"
         )
-        qualificadores = self._qualificadores(token)
-        partes_relacao = (*auxiliares, *particulas, *qualificadores, token)
+        return (
+            *self._auxiliares(token), *particulas, *self._qualificadores(token), *self._foco_restritivo(token),
+            *(copula or (token,)),
+        )
+
+    def _quadro_verbal(self, token: Token, sujeito: Token) -> list[Quadro]:
+        sujeitos = self._sujeitos(sujeito)
+        partes_relacao = self._palavras_relacao(token)
         relacao = renderizar(partes_relacao)
         if self._opaca(token):
             cortes = frozenset(parte.i for parte in (sujeito, *partes_relacao, *filhos(token, "mark", "cc")))
@@ -320,24 +420,13 @@ class _Sentenca:
         passivos = filhos(token, "aux:pass")
         if passivos or sujeito.dep_ == "nsubj:pass":
             quadros = [Quadro(sujeitos, relacao, argumentos, contexto, self._origem(token, "passiva"))]
-            alternativa = self._voz_ativa(token, sujeito, passivos, qualificadores)
+            alternativa = self._voz_ativa(token, sujeito, passivos, self._qualificadores(token))
             if alternativa is not None:
                 quadros.append(alternativa)
             return quadros
         subordinadas = filhos(token, "xcomp")
         if token.lemma_ in perfil.MODAIS and len(argumentos) == len(subordinadas) == 1:
-            subordinada = subordinadas[0]
-            if not filhos(subordinada, *_SUJEITOS, "mark") and len(coordenados(subordinada)) == 1:
-                copula = self._copula(subordinada)
-                complemento = (
-                    self._quadro_copular(subordinada, sujeito, copula) if copula
-                    else self._quadro_verbal(subordinada, sujeito)
-                )[0]
-                relacao = " ".join((relacao, complemento.relacao))
-                return [Quadro(
-                    sujeitos, relacao, complemento.argumentos, (*contexto, *complemento.contexto),
-                    self._origem(token, "modal"),
-                )]
+            return [self._quadro_modal(token, subordinadas[0], sujeito, partes_relacao, contexto)]
         if argumentos and argumentos[0].papel != "obl":
             obliquos = {filho.idx: filho for filho in filhos(token, "obl")}
             adjuntos = tuple(
@@ -351,6 +440,34 @@ class _Sentenca:
                 contexto = self._contexto(token, tuple(arg for arg in argumentos if arg not in adjuntos))
                 argumentos = tuple(arg for arg in argumentos if arg not in adjuntos)
         return [Quadro(sujeitos, relacao, argumentos, contexto, self._origem(token, "verbo"))]
+
+    def _quadro_modal(
+        self, token: Token, subordinada: Token, sujeito: Token, palavras: tuple[Token, ...],
+        contexto: tuple[str, ...],
+    ) -> Quadro:
+        copula = self._copula(subordinada)
+        palavras_subordinada = self._palavras_relacao(subordinada, copula)
+        simples = (
+            not filhos(subordinada, *_SUJEITOS, "mark")
+            and not self._grupo(subordinada)
+            and subordinada.lemma_ not in perfil.MODAIS
+            and not any(filhos(filho, "cc") for filho in filhos(subordinada, "xcomp"))
+        )
+        if simples:
+            complemento = (
+                self._quadro_copular(subordinada, sujeito, copula) if copula
+                else self._quadro_verbal(subordinada, sujeito)
+            )[0]
+            relacao = renderizar((*palavras, *palavras_subordinada))
+            argumentos = complemento.argumentos
+            contexto += complemento.contexto
+        else:
+            antepostos = tuple(termo for termo in palavras_subordinada if termo.i < token.i)
+            relacao = renderizar((*palavras, *antepostos))
+            cortes = frozenset(termo.i for termo in (sujeito, *antepostos))
+            texto = renderizar(subarvore(subordinada, cortar=cortes))
+            argumentos = (Argumento("xcomp", subordinada.idx, (texto,)),)
+        return Quadro(self._sujeitos(sujeito), relacao, argumentos, contexto, self._origem(token, "modal"))
 
     def _voz_ativa(
         self, token: Token, paciente: Token, passivos: tuple[Token, ...], qualificadores: tuple[Token, ...],
@@ -388,8 +505,7 @@ class _Sentenca:
 
     def _quadro_copular(self, token: Token, sujeito: Token, copula: tuple[Token, ...]) -> list[Quadro]:
         sujeitos = self._sujeitos(sujeito)
-        qualificadores = self._qualificadores(token)
-        palavras_relacao = (*copula, *filhos(token, "aux"), *qualificadores)
+        palavras_relacao = self._palavras_relacao(token, copula)
         relacao = renderizar(palavras_relacao)
         atributo = self._atributo(token, sujeito, copula)
         cortes = frozenset(
@@ -410,7 +526,7 @@ class _Sentenca:
 
     def _atributo(self, token: Token, sujeito: Token, copula: tuple[Token, ...]) -> tuple[Token, str] | None:
         if (
-            token.pos_ != "ADJ" or self._qualificadores(token) or self._opaca(token)
+            token.pos_ != "ADJ" or self._restringe_afirmacao(token) or self._opaca(token)
             or self._escopo(token)[0] not in {"principal", "relato"}
         ):
             return None
@@ -439,7 +555,7 @@ class _Sentenca:
                 sujeito = renderizar(subarvore(identificador, cortar=frozenset({nome.i})))
                 predicado = identificador.head
                 if (
-                    self._qualificadores(predicado) or self._opaca(predicado)
+                    self._restringe_afirmacao(predicado) or self._opaca(predicado)
                     or (predicado != identificador and predicado.lemma_ not in perfil.VERBOS_DE_IDENTIFICACAO)
                 ):
                     continue
@@ -452,17 +568,32 @@ class _Sentenca:
         return quadros
 
     def _eventos(self, token: Token, sujeito: Token) -> list[Quadro]:
+        if self._opaca(token) or self._restringe_afirmacao(token) or not any(
+            parte.morph.get("Tense") in (["Past"], ["Imp"])
+            for parte in (token, *self._auxiliares(token), *self._copula(token))
+        ):
+            return []
         quadros = []
         for evento in filhos(token, "obl"):
             lema = evento.lemma_.lower()
+            if lema not in perfil.EVENTOS_COM_PARTICIPANTE and lema not in perfil.EVENTOS_COM_CONTROLE:
+                continue
+            if any(
+                parte.lemma_.lower() in perfil.EVENTOS_NAO_REALIZADOS or parte.lower_ in perfil.NEGACAO
+                for parte in filhos(evento, "amod", "acl", "advmod")
+            ):
+                continue
             marcadores = {"a", "em", "para"}
             complementos = filhos(evento, "nmod")
             destinos = [filho for filho in complementos if preposicao(filho) in marcadores]
             participantes = [filho for filho in complementos if preposicao(filho) == "de"]
-            if len(destinos) != 1 or self._opaca(token) or self._qualificadores(token):
+            if len(destinos) != 1 or filhos(evento, "conj"):
                 continue
             figura = destinos[0]
-            if lema in perfil.EVENTOS_COM_PARTICIPANTE and len(participantes) == 1:
+            if (
+                lema in perfil.EVENTOS_COM_PARTICIPANTE and len(participantes) == 1
+                and preposicao(evento) in {"durante", "após"}
+            ):
                 nome = sem_preposicao(participantes[0])
                 # O perfil oferece somente a forma singular para esses eventos.
                 if participantes[0].morph.get("Number") != ["Sing"] or filhos(participantes[0], "conj"):
