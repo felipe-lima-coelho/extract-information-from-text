@@ -81,7 +81,11 @@ class ExtracaoTest(unittest.TestCase):
         )
         self.assert_triplas(
             "Lia leu o relatório ou corrigiu a carta.",
-            ("Lia", "leu", "o relatório ou corrigiu a carta"),
+            ("Lia", "leu ou corrigiu", "o relatório ou a carta"),
+        )
+        self.assert_triplas(
+            "Lia leu ou corrigiu o relatório.",
+            ("Lia", "leu ou corrigiu", "o relatório"),
         )
 
     def test_preserva_sujeito_coletivo(self):
@@ -93,11 +97,11 @@ class ExtracaoTest(unittest.TestCase):
     def test_coordenacao_com_complemento_compartilhado_ou_foco(self):
         self.assert_triplas(
             "A professora vai ler e revisar o relatório.",
-            ("A professora", "vai ler", "e revisar o relatório"),
+            ("A professora", "vai ler e revisar", "o relatório"),
         )
         self.assert_triplas(
             "A professora não vai ler e revisar o relatório.",
-            ("A professora", "não vai ler", "e revisar o relatório"),
+            ("A professora", "não vai ler e revisar", "o relatório"),
         )
         self.assert_triplas(
             "A professora pode ler ou revisar o relatório.",
@@ -114,8 +118,42 @@ class ExtracaoTest(unittest.TestCase):
         )
         self.assert_triplas(
             "A professora só vai revisar o relatório e corrigir a carta.",
-            ("A professora", "só vai revisar", "o relatório e corrigir a carta"),
+            ("A professora", "só vai revisar e corrigir", "o relatório e a carta"),
         )
+
+    def test_coordenacao_com_objeto_compartilhado_em_relato(self):
+        conteudo = "os fiscais inspecionaram e fotografaram o prédio"
+        self.assert_triplas(
+            conteudo[:1].upper() + conteudo[1:] + ".",
+            ("Os fiscais", "inspecionaram e fotografaram", "o prédio"),
+        )
+        texto = f"Lia disse que {conteudo}."
+        self.assert_triplas(
+            texto,
+            ("Lia", "disse", f"que {conteudo}"),
+            ("os fiscais", "inspecionaram e fotografaram", "o prédio"),
+        )
+        atribuicao, *quadros = self.extrator.quadros(texto)
+        relato = next(quadro for quadro in quadros if quadro.origem.escopo == "relato")
+        self.assertEqual(relato.origem.governador, atribuicao.origem.predicado)
+        self.assertEqual(relato.origem.complemento, atribuicao.argumentos[0].oracao_declarada)
+        self.assert_triplas(
+            "Os fiscais inspecionaram o prédio e fotografaram a garagem.",
+            ("Os fiscais", "inspecionaram", "o prédio"),
+            ("Os fiscais", "fotografaram", "a garagem"),
+        )
+        self.assert_triplas(
+            "Os fiscais examinaram, inspecionaram e fotografaram o prédio.",
+            ("Os fiscais", "examinaram, inspecionaram e fotografaram", "o prédio"),
+        )
+
+    def test_disjuncao_com_sujeitos_distintos_fica_nos_quadros(self):
+        texto = "Ana abriu a janela, ou Paulo fechou a porta."
+        self.assert_triplas(texto)
+        grupo, *_ = self.extrator.quadros(texto)
+        self.assertEqual(grupo.sujeitos, ("Ana", "Paulo"))
+        self.assertEqual(grupo.relacao, "abriu ou fechou")
+        self.assertEqual(grupo.origem.escopo, "coordenação")
 
     def test_passiva_e_flexao_da_alternativa_ativa(self):
         self.assert_triplas(
@@ -136,6 +174,41 @@ class ExtracaoTest(unittest.TestCase):
         self.assert_triplas(
             "O prédio foi fechado por três dias.",
             ("O prédio", "foi fechado", "por três dias"),
+        )
+
+    def test_passiva_modal_com_ordens_distintas_de_negacao(self):
+        for operadores in ("não pode", "pode não", "pode"):
+            with self.subTest(operadores=operadores):
+                self.assert_triplas(
+                    f"A carta {operadores} ser lida pela professora.",
+                    ("A carta", f"{operadores} ser lida", "pela professora"),
+                )
+        self.assert_triplas(
+            "O relatório não pode ser revisado pela professora.",
+            ("O relatório", "não pode ser revisado", "pela professora"),
+        )
+        self.assert_triplas(
+            "A porta não pode ter sido aberta pelo zelador.",
+            ("A porta", "não pode ter sido aberta", "pelo zelador"),
+        )
+        self.assert_triplas(
+            "A engenheira não pode ler a carta.",
+            ("A engenheira", "não pode ler", "a carta"),
+        )
+
+    def test_foco_da_passiva_bloqueia_alternativa_ativa(self):
+        self.assert_triplas(
+            "A carta só foi lida pela professora.",
+            ("A carta", "só foi lida", "pela professora"),
+        )
+        self.assert_triplas(
+            "O relatório foi revisado apenas pela professora.",
+            ("O relatório", "foi revisado", "apenas pela professora"),
+        )
+        self.assert_triplas(
+            "A carta foi lida pela professora.",
+            ("A carta", "foi lida", "pela professora"),
+            ("a professora", "leu", "a carta"),
         )
 
     def test_controle_de_sujeito_sem_afirmar_xcomp(self):

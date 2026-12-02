@@ -6,7 +6,7 @@ import json
 import re
 import unicodedata
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from itertools import product
 from typing import TYPE_CHECKING
@@ -325,7 +325,9 @@ class _Sentenca:
         referente = self._referente(sujeito)
         return (self._frase(sujeito) if referente == sujeito else sem_preposicao(referente),)
 
-    def _os_argumentos(self, token: Token, *, excluir: frozenset[int] = frozenset()) -> tuple[Argumento, ...]:
+    def _os_argumentos(
+        self, token: Token, *, excluir: frozenset[int] = frozenset(), distribuir: bool = True,
+    ) -> tuple[Argumento, ...]:
         argumentos = []
         condicoes = frozenset(parte.i for parte in self._condicoes(token))
         for filho in filhos(token):
@@ -348,7 +350,7 @@ class _Sentenca:
             else:
                 grupo = coordenados(filho)
                 if (
-                    papel == "obj" and token.lemma_ in perfil.OBJETO_DISTRIBUTIVO
+                    distribuir and papel == "obj" and token.lemma_ in perfil.OBJETO_DISTRIBUTIVO
                     and len(grupo) > 1 and all(conector(parte) == "e" for parte in grupo[1:])
                     and not self._qualificadores(token)
                     and not self._foco_restritivo(token)
@@ -363,14 +365,18 @@ class _Sentenca:
             argumentos.append(Argumento(papel, filho.idx, alternativas, declarada))
         return tuple(sorted(argumentos, key=lambda arg: (_FOCO.index(arg.papel), arg.inicio)))
 
-    def _contexto(self, token: Token, argumentos: tuple[Argumento, ...]) -> tuple[str, ...]:
+    def _adjuntos(self, token: Token, argumentos: tuple[Argumento, ...]) -> tuple[Token, ...]:
         argumentos_usados = {arg.inicio for arg in argumentos}
         candidatos = {*filhos(token, "advmod", "advcl", "obl"), *self._condicoes(token)}
         operadores = {*self._qualificadores(token), *self._foco_restritivo(token)}
         return tuple(
-            renderizar(subarvore(filho), minuscula_inicial=True)
-            for filho in sorted(candidatos - operadores, key=lambda parte: parte.i)
+            filho for filho in sorted(candidatos - operadores, key=lambda parte: parte.i)
             if filho.idx not in argumentos_usados
+        )
+
+    def _contexto(self, token: Token, argumentos: tuple[Argumento, ...]) -> tuple[str, ...]:
+        return tuple(
+            renderizar(subarvore(filho), minuscula_inicial=True) for filho in self._adjuntos(token, argumentos)
         )
 
     def _origem(self, token: Token, regra: str) -> Origem:
@@ -403,20 +409,67 @@ class _Sentenca:
             *(copula or (token,)),
         )
 
+    def _quadro_coordenado(self, token: Token, sujeito: Token) -> Quadro:
+        restantes = [token]
+        membros = []
+        while restantes:
+            membro = restantes.pop()
+            membros.append(membro)
+            restantes.extend(self._grupo(membro))
+        membros.sort(key=lambda membro: membro.i)
+
+        palavras = []
+        argumentos = []
+        sujeitos = dict.fromkeys(self._sujeitos(sujeito))
+        origem = self._origem(token, "coordenação")
+        conectores_reconhecidos = True
+        for membro in membros:
+            participante = self._sujeito(membro)
+            if participante is not None:
+                sujeitos.update(dict.fromkeys(self._sujeitos(participante)))
+            copula = self._copula(membro)
+            palavras.extend(self._palavras_relacao(membro, copula))
+            marcadores = filhos(membro, "cc")
+            if not marcadores and membro != token:
+                marcadores = tuple(
+                    parte for parte in filhos(membro, "punct") if parte.i < membro.i and parte.text in {",", ";"}
+                )
+                conectores_reconhecidos &= bool(marcadores)
+            for marcador in marcadores:
+                palavras.extend(subarvore(marcador))
+            if copula:
+                # O predicativo desempenha o papel de complemento da cópula.
+                complementos = self._quadro_copular(membro, participante or sujeito, copula)[0].argumentos
+            else:
+                complementos = self._os_argumentos(membro, distribuir=False)
+                for adjunto in self._adjuntos(membro, complementos):
+                    palavras.extend(subarvore(adjunto))
+            ligacao = conector(membro)
+            if argumentos and complementos and ligacao:
+                primeiro, *resto = complementos
+                primeiro = replace(primeiro, alternativas=tuple(f"{ligacao} {texto}" for texto in primeiro.alternativas))
+                complementos = (primeiro, *resto)
+            argumentos.extend(complementos)
+
+        if len(sujeitos) > 1 or not conectores_reconhecidos:
+            # A projeção perderia a associação entre sujeitos, predicados e conectores.
+            origem = replace(origem, escopo="coordenação")
+        return Quadro(tuple(sujeitos), renderizar(palavras), tuple(argumentos), (), origem)
+
     def _quadro_verbal(self, token: Token, sujeito: Token) -> list[Quadro]:
         sujeitos = self._sujeitos(sujeito)
         partes_relacao = self._palavras_relacao(token)
         relacao = renderizar(partes_relacao)
         if self._opaca(token):
-            cortes = frozenset(parte.i for parte in (sujeito, *partes_relacao, *filhos(token, "mark", "cc")))
-            partes = tuple(
-                parte for filho in filhos(token) if filho.i not in cortes for parte in subarvore(filho, cortar=cortes)
-            )
-            partes += tuple(parte for extra in self._grupo(token) for parte in subarvore(extra))
-            argumento = Argumento("coordenação", token.idx, (renderizar(partes),))
-            return [Quadro(sujeitos, relacao, (argumento,), (), self._origem(token, "coordenação"))]
+            return [self._quadro_coordenado(token, sujeito)]
         argumentos = self._os_argumentos(token)
         contexto = self._contexto(token, argumentos)
+        subordinadas = filhos(token, "xcomp")
+        if (
+            token.lemma_ in perfil.MODAIS and len(subordinadas) == 1
+            and argumentos and argumentos[0].papel == "xcomp"
+        ):
+            return [self._quadro_modal(token, subordinadas[0], sujeito, partes_relacao, contexto, argumentos[1:])]
         passivos = filhos(token, "aux:pass")
         if passivos or sujeito.dep_ == "nsubj:pass":
             quadros = [Quadro(sujeitos, relacao, argumentos, contexto, self._origem(token, "passiva"))]
@@ -424,9 +477,6 @@ class _Sentenca:
             if alternativa is not None:
                 quadros.append(alternativa)
             return quadros
-        subordinadas = filhos(token, "xcomp")
-        if token.lemma_ in perfil.MODAIS and len(argumentos) == len(subordinadas) == 1:
-            return [self._quadro_modal(token, subordinadas[0], sujeito, partes_relacao, contexto)]
         if argumentos and argumentos[0].papel != "obl":
             obliquos = {filho.idx: filho for filho in filhos(token, "obl")}
             adjuntos = tuple(
@@ -443,7 +493,7 @@ class _Sentenca:
 
     def _quadro_modal(
         self, token: Token, subordinada: Token, sujeito: Token, palavras: tuple[Token, ...],
-        contexto: tuple[str, ...],
+        contexto: tuple[str, ...], outros: tuple[Argumento, ...],
     ) -> Quadro:
         copula = self._copula(subordinada)
         palavras_subordinada = self._palavras_relacao(subordinada, copula)
@@ -467,7 +517,7 @@ class _Sentenca:
             cortes = frozenset(termo.i for termo in (sujeito, *antepostos))
             texto = renderizar(subarvore(subordinada, cortar=cortes))
             argumentos = (Argumento("xcomp", subordinada.idx, (texto,)),)
-        return Quadro(self._sujeitos(sujeito), relacao, argumentos, contexto, self._origem(token, "modal"))
+        return Quadro(self._sujeitos(sujeito), relacao, (*argumentos, *outros), contexto, self._origem(token, "modal"))
 
     def _voz_ativa(
         self, token: Token, paciente: Token, passivos: tuple[Token, ...], qualificadores: tuple[Token, ...],
@@ -482,6 +532,8 @@ class _Sentenca:
             )
         ))
         if len(passivos) != 1 or len(agentes) != 1 or len(filhos(token, "aux")) != 1:
+            return None
+        if any(parte.lower_ in perfil.FOCO_RESTRITIVO for parte in subarvore(token)):
             return None
         agente = agentes[0]
         numero = agente.morph.get("Number")
